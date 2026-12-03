@@ -3,6 +3,7 @@
 namespace App\Http\Middleware;
 
 use Illuminate\Http\Request;
+use Inertia\Inertia;
 use Inertia\Middleware;
 
 class HandleInertiaRequests extends Middleware
@@ -31,17 +32,20 @@ class HandleInertiaRequests extends Middleware
     {
         return [
             ...parent::share($request),
-            'auth' => [
+            'auth' => Inertia::always(fn () => [
                 'user' => $request->user(),
-            ],
+            ]),
             'flash' => [
-                'success' => fn () => $request->session()->get('success'),
-                'error' => fn () => $request->session()->get('error'),
-                'warning' => fn () => $request->session()->get('warning'),
-                'info' => fn () => $request->session()->get('info'),
-                'id' => fn () => $request->session()->hasAny(['success', 'error', 'warning', 'info'])
-                    ? uniqid('', true)
-                    : null,
+                'success' => fn () => $request->hasSession() ? $request->session()->get('success') : null,
+                'error' => fn () => $request->hasSession() ? $request->session()->get('error') : null,
+                'warning' => fn () => $request->hasSession() ? $request->session()->get('warning') : null,
+                'info' => fn () => $request->hasSession() ? $request->session()->get('info') : null,
+                'id' => fn () => ($request->hasSession() && (
+                    $request->session()->has('success') ||
+                    $request->session()->has('error') ||
+                    $request->session()->has('warning') ||
+                    $request->session()->has('info')
+                )) ? uniqid('', true) : null,
             ],
         ];
     }

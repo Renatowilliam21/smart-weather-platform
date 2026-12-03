@@ -38,7 +38,10 @@ class Estacao extends Model
     protected static function booted(): void
     {
         static::saved(fn () => Cache::forget('api_v1_estacoes_lista'));
-        static::deleted(fn () => Cache::forget('api_v1_estacoes_lista'));
+        static::deleted(function () {
+            Cache::forget('api_v1_estacoes_lista');
+            Cache::forget('estacoes_leituras_count');
+        });
     }
 
     public function getActivitylogOptions(): LogOptions

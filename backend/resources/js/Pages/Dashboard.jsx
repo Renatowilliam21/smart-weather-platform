@@ -112,6 +112,11 @@ function EstacaoCard({ estacao }) {
     return (
         <Link
             href={route('estacoes.show', estacao.id)}
+            onClick={() => {
+                try {
+                    sessionStorage.setItem('origem_detalhe_estacao', 'dashboard');
+                } catch {}
+            }}
             className={`flex flex-col justify-between bg-white overflow-hidden shadow-sm sm:rounded-lg p-6 hover:shadow-md transition-shadow ${
                 estacao.offline ? 'ring-2 ring-red-300' : ''
             }`}
@@ -413,7 +418,7 @@ export default function Dashboard({
                         />
                     </Suspense>
 
-                    <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-stretch">
+                    <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
                         <PainelAlertasRecentes
                             alertas={alertasRecentes}
                             exibirEstacao

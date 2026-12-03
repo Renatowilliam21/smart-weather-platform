@@ -1,5 +1,5 @@
 import AuthenticatedLayout from '@/Layouts/AuthenticatedLayout';
-import { BarraFiltroTemporal } from '@/Components/Dashboard/SeletoresPeriodo';
+import { BarraFiltroTemporal, obterDataLocalISO } from '@/Components/Dashboard/SeletoresPeriodo';
 import {
     formatarNumero,
     formatarValorMetrica,
@@ -377,8 +377,13 @@ export default function Show({ estacao, periodo, dataReferencia, metrica, boleti
         </div>
     ), [estacao.id, estacao.nome]);
 
-    const hojeISO = new Date().toISOString().split('T')[0];
-    const podeAvancarBoletim = dataReferencia < hojeISO;
+    const hojeISO = obterDataLocalISO();
+    const podeAvancarBoletim =
+        periodo === 'ano'
+            ? dataReferencia.slice(0, 4) < hojeISO.slice(0, 4)
+            : periodo === 'mes'
+            ? dataReferencia.slice(0, 7) < hojeISO.slice(0, 7)
+            : dataReferencia < hojeISO;
 
     return (
         <AuthenticatedLayout breadcrumbs={breadcrumbs} header={header}>
@@ -421,7 +426,7 @@ export default function Show({ estacao, periodo, dataReferencia, metrica, boleti
                                                 disabled={carregando}
                                                 className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors ${
                                                     metrica === m.valor
-                                                        ? 'bg-indigo-50 text-indigo-700 border border-indigo-200 shadow-xs'
+                                                        ? 'bg-indigo-50 text-indigo-700 border border-indigo-200 shadow-sm'
                                                         : 'bg-gray-50 text-gray-600 border border-gray-200 hover:bg-gray-100'
                                                 }`}
                                             >

@@ -1,6 +1,6 @@
 /***************************************************************************
  * SMART WEATHER PLATFORM
- * Firmware v2.11 (ESP32 WROOM-32 tradicional, GPIO21/22 + Wire1 GPIO25/33)
+ * Firmware v2.13 (ESP32 WROOM-32 tradicional, GPIO21/22 + Wire1 GPIO25/33)
  *
  * Sensores suportados (deteccao automatica por chip ID + redundancia):
  *   - Globo negro (ITGU): AHT10 isolado no Wire1 (SDA=25, SCL=33 a 50 kHz)
@@ -12,33 +12,41 @@
  *     (endereco 0x38 - o AHT10 do globo negro roda isolado no Wire1 para
  *     nao conflitar nem travar o BMP280/demais sensores do barramento padrao)
  *   - GUVA-S12SD (UV) e LDR / VEML7700 (luminosidade)
+ *   - Pluviometro de bascula PB10 (0.25 mm/pulso) com filtro digital anti-ruido
+ *   - Anemometro (GPIO 27) e suporte opcional a Biruta (GPIO 32)
  * Modulos OPCIONAIS (detectados automaticamente no boot):
- *   - RTC DS3231: se ausente, usa o horario do proprio servidor ao receber
- *   - EEPROM AT24C32: se ausente, usa fila de 1 posicao na RAM (sem
+ *   - RTC DS3231 / DS1307 (0x68): se ausente, usa o horario do servidor ao receber
+ *   - EEPROM AT24C32 (0x50): se ausente, usa fila de 1 posicao na RAM (sem
  *     persistencia contra queda de energia, mas com nova tentativa ate
  *     conseguir enviar). Assim que a EEPROM for instalada fisicamente,
- *     o firmware passa a usar a fila completa (~90 registros) sozinho,
+ *     o firmware passa a usar a fila completa (~88 registros) sozinho,
  *     sem precisar de nenhuma alteracao de codigo.
  *
  * Historico resumido de versoes (detalhes completos no README.md):
  *   v2.2: EEPROM/RTC opcionais, com deteccao automatica e fallback em RAM
- *   v2.3: fórmula do ITU corrigida para Buffington et al. (1982)
+ *   v2.3: formula do ITU corrigida para Buffington et al. (1982)
  *   v2.4: corrige conflito de inicializacao do Watchdog Timer
  *   v2.5: adiciona sensor SHT41 (alta precisao) como prioridade maxima
  *   v2.6: adiciona sensor ENS160 (qualidade do ar: CO2eq/TVOC/AQI)
  *   v2.7: nao descarta o ciclo inteiro se so o sensor UV falhar
  *   v2.8: adiciona Teste de Degrau (OMM) e Indice de Calor NOAA
- *   v2.9: corrige validacao do indice "proximoRegistro" da EEPROM (antes
- *         so "totalRegistros" era validado, permitindo indice fora dos
- *         limites fisicos se a EEPROM tivesse dado corrompido/nao
- *         inicializado, travando o envio silenciosamente)
+ *   v2.9: corrige validacao do indice "proximoRegistro" da EEPROM
  *   v2.10: adiciona pluviometro de bascula (chuva_mm), anemometro
- *          (vel_vento) e sensor VEML7700 (luminosidade em lux, prioridade
- *          sobre o LDR analogico)
+ *          (vel_vento) e sensor VEML7700 (luminosidade em lux)
  *   v2.11: adiciona suporte ao AHT10 no globo negro via segundo barramento
  *          I2C por hardware (Wire1: SDA=25, SCL=33 a 50 kHz), mantendo
- *          fallback automatico para o DHT22 (GPIO 4) e preservando GPIO 26
- *          livre para o pluviometro
+ *          fallback automatico para o DHT22 (GPIO 4) nas estacoes antigas
+ *   v2.12: unifica ciclo de 30s, calibra pluviometro PB10 em 0.25 mm/pulso,
+ *          adiciona filtro digital anti-ruido em tempo real via FreeRTOS,
+ *          separa confirmacao de envio entre Local e Producao e mantem
+ *          biruta (GPIO 32) desativada por padrao (BIRUTA_INSTALADA = false)
+ *          para nao enviar leituras flutuantes sem sensor fisico
+ *   v2.13: corrige escrita na EEPROM AT24C32 (endereco de 2 bytes no
+ *          cabecalho da fila + ACK polling no lugar do delay(5) fixo, que
+ *          corrompia registros e travava os envios), autoteste da EEPROM no
+ *          boot com fallback automatico para RAM, validacao completa da data
+ *          do RTC antes de enviar registrado_em, sincronizacao do RTC via
+ *          NTP (UTC-3) e flag ANEMOMETRO_INSTALADO
  ***************************************************************************/
 
 //==============================
@@ -67,6 +75,7 @@
 #include <RTClib.h>
 #include <Preferences.h>
 #include <esp_task_wdt.h>
+#include <time.h>
 #include <math.h>
 
 //==============================
@@ -86,8 +95,19 @@
 #define GLOBO_I2C_CLOCK_HZ 50000UL
 #define BOTAO_RESET_PIN 0
 #define ENDERECO_EEPROM_I2C 0x50
+#define ENDERECO_RTC_I2C 0x68
 #define PLUVIOMETRO_PIN 26
 #define ANEMOMETRO_PIN 27
+#define DIRECAO_VENTO_PIN 32
+
+// Sensores mecanicos opcionais por estacao:
+// - ANEMOMETRO_INSTALADO: deixe "true" nas duas estacoes que possuem
+//   anemometro fisico no GPIO 27; mude para "false" nas demais para nao ler
+//   ruido em pino aberto nem enviar vel_vento falso.
+// - BIRUTA_INSTALADA: mantenha "false" enquanto nenhuma estacao tiver biruta
+//   no GPIO 32 (evita angulos aleatorios de pino analogico flutuando).
+const bool ANEMOMETRO_INSTALADO = true;
+const bool BIRUTA_INSTALADA = false;
 
 //==============================
 // WATCHDOG
@@ -111,15 +131,15 @@ const float PRESSAO_MAX_VALIDA = 1100.0;
 DHT dht(DHT_PIN, DHT_TYPE);
 Adafruit_BME280 bme;
 Adafruit_BMP280 bmp;
-Adafruit_AHTX0 aht;       // AHT10/AHT21 de ambiente no barramento padrao Wire (21/22)
-Adafruit_AHTX0 ahtGlobo;  // AHT10 do globo negro isolado no Wire1 (25/33)
+Adafruit_AHTX0 aht;      // AHT10/AHT21 de ambiente no barramento padrao Wire (21/22)
+Adafruit_AHTX0 ahtGlobo; // AHT10 do globo negro isolado no Wire1 (25/33)
 Adafruit_SHT4x sht4 = Adafruit_SHT4x();
 #if SUPORTE_VEML7700
 Adafruit_VEML7700 veml = Adafruit_VEML7700();
 #endif
 ScioSense_ENS160 ens160_addr52(ENS160_I2CADDR_0); // 0x52
 ScioSense_ENS160 ens160_addr53(ENS160_I2CADDR_1); // 0x53
-ScioSense_ENS160* ens160 = nullptr;
+ScioSense_ENS160 *ens160 = nullptr;
 RTC_DS3231 rtc;
 Preferences preferencias;
 WebServer servidorAdmin(80);
@@ -153,10 +173,10 @@ String ultimoStatusLocal = "aguardando";
 String ultimoStatusProducao = "aguardando";
 
 //==============================
-// INTERVALOS (envio de 1 em 1 minuto para o sistema web)
+// INTERVALOS (envio a cada 30 segundos)
 //==============================
-const unsigned long INTERVALO_COLETA_MS = 15000;          // coleta 1 amostra a cada 15s (4 amostras/min)
-const unsigned long INTERVALO_AGREGACAO_MS = 60000;       // fecha a media e envia a cada 1 minuto (60s)
+const unsigned long INTERVALO_COLETA_MS = 15000;          // coleta 1 amostra a cada 15s (2 amostras por ciclo de 30s)
+const unsigned long INTERVALO_AGREGACAO_MS = 30000;       // fecha a media e envia a cada 30s
 const unsigned long INTERVALO_TENTATIVA_ENVIO_MS = 15000; // nova tentativa rapida caso o envio falhe
 
 unsigned long ultimaColeta = 0;
@@ -187,11 +207,42 @@ struct Acumulador {
     }
 };
 
+struct AcumuladorAngular {
+    double somaSin = 0;
+    double somaCos = 0;
+    int quantidade = 0;
+
+    void adicionar(float anguloGraus) {
+        if (!isnan(anguloGraus)) {
+            float rad = anguloGraus * PI / 180.0;
+            somaSin += sin(rad);
+            somaCos += cos(rad);
+            quantidade++;
+        }
+    }
+
+    float media() const {
+        if (quantidade == 0) return NAN;
+        float mediaSin = somaSin / quantidade;
+        float mediaCos = somaCos / quantidade;
+        float angulo = atan2(mediaSin, mediaCos) * 180.0 / PI;
+        if (angulo < 0) angulo += 360.0;
+        return angulo;
+    }
+
+    void limpar() {
+        somaSin = 0;
+        somaCos = 0;
+        quantidade = 0;
+    }
+};
+
 Acumulador acTempGloboNegro, acUmidGloboNegro;
 Acumulador acTempAr, acUmidAr;
 Acumulador acPressao, acAltitude;
 Acumulador acCo2, acTvoc, acAqi;
 Acumulador acUV, acLDR;
+AcumuladorAngular acDirecaoVento;
 
 //==============================
 // CONTADORES DE DIAGNOSTICO
@@ -201,7 +252,7 @@ unsigned long registrosDescartadosChecksum = 0;
 unsigned long trocasDeFonteAmbiente = 0;
 
 // Teste de Degrau (WMO): rejeita saltos bruscos e fisicamente implausiveis
-// entre leituras consecutivas (variacao maxima de 3.0C por minuto),
+// entre leituras consecutivas (variacao maxima de 3.0C por amostra),
 // complementando a validacao de faixa absoluta ja existente.
 const float DEGRAU_MAX_VARIACAO_C = 3.0;
 float ultimaTempGloboNegroValida = NAN;
@@ -234,10 +285,16 @@ struct RegistroMeteorologico {
     float co2, tvoc, aqi;
     float ITGU, ITU;
     float indiceCalor;
-    float chuvaMm, velVento;
-    bool enviado;
+    float chuvaMm, velVento, direcaoVento;
+    uint8_t enviado; // Bitmask (1 byte, compativel com bool legado): 0=pendente, 0x01=legado ok, 0x02=local ok, 0x04=producao ok
     uint32_t checksum;
 };
+
+const uint8_t ENVIO_PENDENTE = 0x00;
+const uint8_t ENVIO_LEGADO_OK = 0x01;
+const uint8_t ENVIO_LOCAL_OK = 0x02;
+const uint8_t ENVIO_PRODUCAO_OK = 0x04;
+const uint8_t ENVIO_COMPLETO = ENVIO_LOCAL_OK | ENVIO_PRODUCAO_OK;
 
 const int TAM_REGISTRO = sizeof(RegistroMeteorologico);
 const int ENDERECO_CONTROLE = 0;
@@ -245,31 +302,111 @@ const int ENDERECO_DADOS = 32;
 const int CAPACIDADE_EEPROM_BYTES = 4096;
 const int MAX_REGISTROS = (CAPACIDADE_EEPROM_BYTES - ENDERECO_DADOS) / TAM_REGISTRO;
 
-// Pluviometro de bascula: cada pulso magnetico representa uma quantidade
-// fixa de chuva. TODO: confirmar/recalibrar com o fabricante do sensor.
-const float MM_POR_PULSO_CHUVA = 0.5;
+// Pluviometro de bascula PB10: cada basculamento equivale a 0.25 mm de chuva.
+// Filtro digital anti-ruido (EMI / rede eletrica / repique mecanico):
+//   1) A interrupcao FALLING apenas acorda imediatamente (em microssegundos)
+//      a tarefa dedicada "tarefaPluviometro" via notificacao FreeRTOS segura em IRAM.
+//   2) A tarefa faz 7 leituras do pino espacadas de 1 ms (janela de 6 ms) e exige
+//      pelo menos 5 leituras em LOW (descarta 100% dos picos eletricos/EMI de
+//      microssegundos, tolerando eventual repique inicial da lamina do reed switch).
+//   3) Exige que o contato volte a abrir (2 leituras HIGH seguidas) em ate 2s,
+//      evitando contagem falsa caso o cabo entre em curto com GND.
+//   4) Aplica janela morta (debounce) de 450 ms apos cada pulso valido e limpa
+//      notificacoes residuais de repique na abertura.
+const float MM_POR_PULSO_CHUVA = 0.25;
+const float CHUVA_MAX_MM_POR_CICLO = 50.0;
+const int AMOSTRAS_VALIDACAO_CHUVA = 7;
+const int MIN_AMOSTRAS_BAIXAS_CHUVA = 5;
+const unsigned long TIMEOUT_ABERTURA_REED_MS = 2000;
+const unsigned long DEBOUNCE_CHUVA_MS = 450;
+
 volatile unsigned long pulsosChuvaContador = 0;
-volatile unsigned long ultimoPulsoChuvaMs = 0;
+volatile unsigned long pulsosChuvaRuidoDescartados = 0;
+TaskHandle_t taskPluviometroHandle = NULL;
 
 // Anemometro: formula padrao (km/h = pulsos/segundo x 2.4) usada em
-// anemometros de copo hobby comuns. TODO: recalibrar com instrumento de
-// referencia assim que possivel - a constante exata depende do raio das
-// conchas do modelo especifico.
+// anemometros de copo hobby comuns.
 const float CONSTANTE_ANEMOMETRO = 2.4;
 volatile unsigned long pulsosVentoContador = 0;
 volatile unsigned long ultimoPulsoVentoMs = 0;
 
 void IRAM_ATTR isrPluviometro() {
-    unsigned long agora = millis();
-    if (agora - ultimoPulsoChuvaMs > 15) {
-        pulsosChuvaContador++;
-        ultimoPulsoChuvaMs = agora;
+    if (taskPluviometroHandle != NULL) {
+        BaseType_t despertarTarefa = pdFALSE;
+        vTaskNotifyGiveFromISR(taskPluviometroHandle, &despertarTarefa);
+        if (despertarTarefa == pdTRUE) {
+            portYIELD_FROM_ISR();
+        }
+    }
+}
+
+void tarefaPluviometro(void *pvParameters) {
+    for (;;) {
+        // Dorme sem consumir CPU ate ocorrer uma borda de descida (FALLING) no GPIO 26
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+
+        // Etapa 1: Valida largura minima do pulso (7 amostras em 0..6 ms)
+        int leiturasBaixas = 0;
+        for (int i = 0; i < AMOSTRAS_VALIDACAO_CHUVA; i++) {
+            if (digitalRead(PLUVIOMETRO_PIN) == LOW) {
+                leiturasBaixas++;
+            }
+            if (i + 1 < AMOSTRAS_VALIDACAO_CHUVA) {
+                vTaskDelay(pdMS_TO_TICKS(1));
+            }
+        }
+
+        if (leiturasBaixas < MIN_AMOSTRAS_BAIXAS_CHUVA) {
+            pulsosChuvaRuidoDescartados++;
+            // Pausa curta para amortecer rajadas de EMI (ex.: partida de compressor)
+            // e limpa notificacoes espurias geradas nesse intervalo.
+            vTaskDelay(pdMS_TO_TICKS(5));
+            ulTaskNotifyTake(pdTRUE, 0);
+            continue;
+        }
+
+        // Etapa 2: Confirma que o reed switch reabriu dentro do tempo fisico maximo
+        unsigned long inicioEsperaMs = millis();
+        int leiturasAltasSeguidas = 0;
+        bool contatoReabriu = false;
+
+        while ((millis() - inicioEsperaMs) < TIMEOUT_ABERTURA_REED_MS) {
+            if (digitalRead(PLUVIOMETRO_PIN) == HIGH) {
+                leiturasAltasSeguidas++;
+                if (leiturasAltasSeguidas >= 2) {
+                    contatoReabriu = true;
+                    break;
+                }
+            } else {
+                leiturasAltasSeguidas = 0;
+            }
+            vTaskDelay(pdMS_TO_TICKS(2));
+        }
+
+        if (contatoReabriu) {
+            noInterrupts();
+            pulsosChuvaContador++;
+            interrupts();
+
+            // Etapa 3: Debounce de 450 ms contra repique mecanico da bascula
+            vTaskDelay(pdMS_TO_TICKS(DEBOUNCE_CHUVA_MS));
+        } else {
+            // Cabo em curto com GND ou reed switch colado (> 2s): aguarda liberar
+            pulsosChuvaRuidoDescartados++;
+            while (digitalRead(PLUVIOMETRO_PIN) == LOW) {
+                vTaskDelay(pdMS_TO_TICKS(50));
+            }
+            vTaskDelay(pdMS_TO_TICKS(DEBOUNCE_CHUVA_MS));
+        }
+
+        // Descarta qualquer notificacao residual acumulada durante o pulso/debounce
+        ulTaskNotifyTake(pdTRUE, 0);
     }
 }
 
 void IRAM_ATTR isrAnemometro() {
     unsigned long agora = millis();
-    if (agora - ultimoPulsoVentoMs > 5) {
+    if (agora - ultimoPulsoVentoMs > 10) {
         pulsosVentoContador++;
         ultimoPulsoVentoMs = agora;
     }
@@ -287,6 +424,10 @@ bool registroPendenteRAMValido = false;
 void inicializarSensores();
 byte identificarChipBmx(byte endereco);
 bool detectarEeprom();
+bool aguardarEepromPronta(unsigned long timeoutMs = 20);
+bool dataHoraValida(const DateTime &dt);
+bool rtcParadoOuSemHora();
+void sincronizarRtcViaNTP();
 void coletarAmostra();
 void lerGloboNegro(float &temperatura, float &umidade);
 void lerAmbiente(float &temperatura, float &umidade, float globoTempJaLido, float globoUmidJaLido);
@@ -294,8 +435,10 @@ void lerPressaoAltitude(float &pressao, float &altitude);
 void lerQualidadeAr(float &co2, float &tvoc, float &aqi);
 float lerUV();
 float lerLDR();
+float lerDirecaoVento();
+void tarefaPluviometro(void *pvParameters);
 bool faixaValida(float valor, float minimo, float maximo);
-void escreverEEPROM(int endereco, byte valor);
+bool escreverEEPROM(int endereco, byte valor);
 byte lerEEPROM(int endereco);
 void salvarControleEEPROM();
 void carregarControleEEPROM();
@@ -305,7 +448,7 @@ bool lerRegistro(int indice, RegistroMeteorologico &registro);
 void gravarRegistro(int indice, RegistroMeteorologico registro);
 void tentarDrenarFila();
 String montarJSON(const RegistroMeteorologico &r);
-bool enviarParaUmServidor(const char* url, const char* token, const String& json, String& status);
+bool enviarParaUmServidor(const char *url, const char *token, const String &json, String &status);
 float calcularPontoOrvalho(float temperatura, float umidade);
 float calcularITGU(float temperatura, float umidade);
 float calcularITU(float temperatura, float umidade);
@@ -326,13 +469,21 @@ void setup() {
     pinMode(BOTAO_RESET_PIN, INPUT_PULLUP);
 
     pinMode(PLUVIOMETRO_PIN, INPUT_PULLUP);
+    delay(10); // estabiliza o pull-up no cabo antes de habilitar a interrupcao
+    xTaskCreatePinnedToCore(tarefaPluviometro, "Pluviometro", 2048, NULL, 3,
+                            &taskPluviometroHandle, 1);
     attachInterrupt(digitalPinToInterrupt(PLUVIOMETRO_PIN), isrPluviometro, FALLING);
-    pinMode(ANEMOMETRO_PIN, INPUT_PULLUP);
-    attachInterrupt(digitalPinToInterrupt(ANEMOMETRO_PIN), isrAnemometro, FALLING);
+
+    if (ANEMOMETRO_INSTALADO) {
+        pinMode(ANEMOMETRO_PIN, INPUT_PULLUP);
+        attachInterrupt(digitalPinToInterrupt(ANEMOMETRO_PIN), isrAnemometro, FALLING);
+    } else {
+        pinMode(ANEMOMETRO_PIN, INPUT_PULLDOWN);
+    }
 
     Serial.println("\n==============================");
-    Serial.println(" SMART WEATHER PLATFORM v2.11 ");
-    Serial.println(" ESP32 tradicional (GPIO21/22) ");
+    Serial.println(" SMART WEATHER PLATFORM v2.13 ");
+    Serial.println(" ESP32 (Wire 21/22 + Wire1 25/33) ");
     Serial.println("==============================");
 
     // O core Arduino-ESP32 ja inicializa um watchdog padrao (com timeout
@@ -364,6 +515,7 @@ void setup() {
 
     carregarConfiguracao();
     configurarWiFi();
+    sincronizarRtcViaNTP();
     configurarServidorAdmin();
 
     Serial.println("Sistema pronto!");
@@ -388,17 +540,17 @@ void loop() {
         }
         if (comando == "status_fila") {
             if (eepromDisponivel) {
-                Serial.printf("Fila (EEPROM): %d/%d | Fonte ambiente: %s | Trocas: %lu | Descartes faixa: %lu | Descartes checksum: %lu\n",
+                Serial.printf("Fila (EEPROM): %d/%d | Fonte ambiente: %s | Trocas: %lu | Descartes faixa: %lu | Descartes checksum: %lu | Ruido chuva filtrado: %lu\n",
                     totalRegistros, MAX_REGISTROS, fonteAmbienteAtual.c_str(), trocasDeFonteAmbiente,
-                    leiturasDescartadasFaixa, registrosDescartadosChecksum);
+                    leiturasDescartadasFaixa, registrosDescartadosChecksum, pulsosChuvaRuidoDescartados);
             } else {
-                Serial.printf("Fila (RAM, sem EEPROM): %s | Fonte ambiente: %s | Trocas: %lu | Descartes faixa: %lu\n",
+                Serial.printf("Fila (RAM, sem EEPROM): %s | Fonte ambiente: %s | Trocas: %lu | Descartes faixa: %lu | Ruido chuva filtrado: %lu\n",
                     registroPendenteRAMValido ? "1 pendente" : "vazia", fonteAmbienteAtual.c_str(),
-                    trocasDeFonteAmbiente, leiturasDescartadasFaixa);
+                    trocasDeFonteAmbiente, leiturasDescartadasFaixa, pulsosChuvaRuidoDescartados);
             }
         }
         if (comando == "sensores") {
-            Serial.printf("Globo Negro: %s | SHT41: %s | BME280: %s | BMP280: %s | AHT10(Amb): %s | ENS160: %s | VEML7700: %s | RTC: %s | EEPROM: %s\n",
+            Serial.printf("Globo Negro: %s | SHT41: %s | BME280: %s | BMP280: %s | AHT10(Amb): %s | ENS160: %s | VEML7700: %s | Biruta: %s | RTC: %s | EEPROM: %s\n",
                 ahtGloboDisponivel ? "AHT10 (Wire1 25/33)" : "DHT22 (GPIO4)",
                 sht4Disponivel ? "sim" : "nao",
                 bmeDisponivel ? "sim" : "nao",
@@ -406,6 +558,7 @@ void loop() {
                 ahtDisponivel ? "sim" : "nao",
                 ens160Disponivel ? "sim" : "nao",
                 vemlDisponivel ? "sim" : "nao",
+                BIRUTA_INSTALADA ? "ativa (GPIO32)" : "desativada",
                 rtcDisponivel ? "sim" : "nao",
                 eepromDisponivel ? "sim" : "nao");
         }
@@ -427,7 +580,7 @@ void loop() {
     if (agora - ultimaAgregacao >= INTERVALO_AGREGACAO_MS || ultimaAgregacao == 0) {
         gravarRegistroPendente();
         ultimaAgregacao = agora;
-        ultimaTentativaEnvio = 0; // dispara o envio imediatamente ao fechar o minuto
+        ultimaTentativaEnvio = 0; // dispara o envio imediatamente ao fechar o ciclo
     }
 
     if (agora - ultimaTentativaEnvio >= INTERVALO_TENTATIVA_ENVIO_MS || ultimaTentativaEnvio == 0) {
@@ -451,26 +604,137 @@ byte identificarChipBmx(byte endereco) {
     return Wire.read();
 }
 
+bool aguardarEepromPronta(unsigned long timeoutMs) {
+    unsigned long inicio = millis();
+    while ((millis() - inicio) < timeoutMs) {
+        Wire.beginTransmission(ENDERECO_EEPROM_I2C);
+        if (Wire.endTransmission() == 0) {
+            return true;
+        }
+        delay(1);
+    }
+    return false;
+}
+
 bool detectarEeprom() {
     Wire.beginTransmission(ENDERECO_EEPROM_I2C);
-    return Wire.endTransmission() == 0;
+    if (Wire.endTransmission() != 0) return false;
+
+    // Autoteste real de escrita/leitura no byte reservado 31 (antes de ENDERECO_DADOS=32).
+    // Se a gravacao falhar (subtensao, pino WP ativo, chip ruim), desativa a
+    // EEPROM automaticamente para nao bloquear os envios (usa a RAM).
+    const int ENDERECO_TESTE = 31;
+    byte original = lerEEPROM(ENDERECO_TESTE);
+    if (!escreverEEPROM(ENDERECO_TESTE, 0x5A) || lerEEPROM(ENDERECO_TESTE) != 0x5A) {
+        Serial.println("AVISO: EEPROM respondeu em 0x50 mas falhou no autoteste de escrita (0x5A). Usando RAM.");
+        return false;
+    }
+    if (!escreverEEPROM(ENDERECO_TESTE, 0xA5) || lerEEPROM(ENDERECO_TESTE) != 0xA5) {
+        Serial.println("AVISO: EEPROM respondeu em 0x50 mas falhou no autoteste de escrita (0xA5). Usando RAM.");
+        return false;
+    }
+    escreverEEPROM(ENDERECO_TESTE, original);
+    return true;
+}
+
+bool dataHoraValida(const DateTime &dt) {
+    return dt.year() >= 2025 && dt.year() <= 2099
+        && dt.month() >= 1 && dt.month() <= 12
+        && dt.day() >= 1 && dt.day() <= 31
+        && dt.hour() <= 23 && dt.minute() <= 59 && dt.second() <= 59;
+}
+
+// Compativel tanto com DS3231 (flag OSF no registrador 0x0F via rtc.lostPower())
+// quanto com DS1307 / TinyRTC HW-111 (bit 7 CH = Clock Halt no registrador 0x00).
+bool rtcParadoOuSemHora() {
+    Wire.beginTransmission(ENDERECO_RTC_I2C);
+    Wire.write(0x00);
+    if (Wire.endTransmission(false) == 0 && Wire.requestFrom(ENDERECO_RTC_I2C, 1) == 1) {
+        byte regSegundos = Wire.read();
+        if ((regSegundos & 0x80) != 0) {
+            return true; // Oscilador parado (tipico de DS1307 novo ou sem bateria)
+        }
+    }
+    DateTime agora = rtc.now();
+    if (!dataHoraValida(agora)) {
+        return true;
+    }
+    return rtc.lostPower();
+}
+
+void sincronizarRtcViaNTP() {
+    if (WiFi.status() != WL_CONNECTED) return;
+
+    // Fuso America/Fortaleza (UTC-3, sem horario de verao) - mesmo do backend
+    configTime(-3 * 3600, 0, "a.st1.ntp.br", "pool.ntp.org", "time.nist.gov");
+    struct tm infoTempo;
+    if (!getLocalTime(&infoTempo, 5000)) {
+        Serial.println("NTP: servidor de hora indisponivel no momento (mantendo relogio atual).");
+        return;
+    }
+
+    DateTime horaNtp(
+        infoTempo.tm_year + 1900,
+        infoTempo.tm_mon + 1,
+        infoTempo.tm_mday,
+        infoTempo.tm_hour,
+        infoTempo.tm_min,
+        infoTempo.tm_sec
+    );
+
+    if (!rtcDisponivel) {
+        Serial.printf("Hora atual via NTP (sem RTC ativo): %04d-%02d-%02d %02d:%02d:%02d\n",
+            horaNtp.year(), horaNtp.month(), horaNtp.day(),
+            horaNtp.hour(), horaNtp.minute(), horaNtp.second());
+        return;
+    }
+
+    DateTime horaRtc = rtc.now();
+    bool precisaAjustar = !dataHoraValida(horaRtc) || rtcParadoOuSemHora()
+        || labs((long)horaNtp.unixtime() - (long)horaRtc.unixtime()) > 60;
+
+    if (precisaAjustar) {
+        rtc.adjust(horaNtp);
+        delay(10);
+        DateTime conferido = rtc.now();
+        if (dataHoraValida(conferido) &&
+            labs((long)horaNtp.unixtime() - (long)conferido.unixtime()) <= 15) {
+            Serial.printf("RTC sincronizado via NTP (UTC-3): %04d-%02d-%02d %02d:%02d:%02d\n",
+                conferido.year(), conferido.month(), conferido.day(),
+                conferido.hour(), conferido.minute(), conferido.second());
+        } else {
+            Serial.println("AVISO: RTC em 0x68 nao aceitou o ajuste de hora (DS1307 precisa de VCC em 5V/VIN). Desativando registrado_em; o servidor definira o horario.");
+            rtcDisponivel = false;
+        }
+    } else {
+        Serial.printf("RTC conferido com NTP (UTC-3): %04d-%02d-%02d %02d:%02d:%02d\n",
+            horaRtc.year(), horaRtc.month(), horaRtc.day(),
+            horaRtc.hour(), horaRtc.minute(), horaRtc.second());
+    }
 }
 
 void inicializarSensores() {
     Wire.begin(SDA_PIN, SCL_PIN);
 
     // Deteccao automatica do globo negro: tenta primeiro o AHT10 isolado no
-    // segundo barramento I2C por hardware (Wire1: SDA=25, SCL=33 a 50 kHz).
-    // Se nao responder, libera o Wire1 e usa o DHT22 no GPIO 4 como fallback.
+    // segundo barramento I2C por hardware (Wire1: SDA=25, SCL=33 a 50 kHz),
+    // com ate 3 tentativas rapidas para tolerar tempo de subida da fonte.
+    // Nas estacoes antigas (sem AHT10 no Wire1), desliga o Wire1 e usa o
+    // DHT22 no GPIO 4 automaticamente como fallback.
     Wire1.begin(GLOBO_SDA_PIN, GLOBO_SCL_PIN, GLOBO_I2C_CLOCK_HZ);
-    delay(50);
-    if (ahtGlobo.begin(&Wire1)) {
-        Wire1.setClock(GLOBO_I2C_CLOCK_HZ);
-        ahtGloboDisponivel = true;
+    Wire1.setTimeOut(50);
+    for (int tentativa = 0; tentativa < 3 && !ahtGloboDisponivel; tentativa++) {
+        delay(50);
+        if (ahtGlobo.begin(&Wire1)) {
+            Wire1.setClock(GLOBO_I2C_CLOCK_HZ);
+            ahtGloboDisponivel = true;
+        }
+    }
+
+    if (ahtGloboDisponivel) {
         Serial.printf("Globo negro: AHT10 encontrado no Wire1 (SDA=%d, SCL=%d, clock=%lu Hz).\n",
             GLOBO_SDA_PIN, GLOBO_SCL_PIN, GLOBO_I2C_CLOCK_HZ);
     } else {
-        ahtGloboDisponivel = false;
         Wire1.end();
         dht.begin();
         Serial.printf("Globo negro: AHT10 nao encontrado no Wire1 (SDA=%d, SCL=%d). Usando DHT22 no GPIO %d (fallback).\n",
@@ -539,19 +803,32 @@ void inicializarSensores() {
 #else
     Serial.println("Luminosidade sera lida via LDR analogico (0-100).");
 #endif
+
     rtcDisponivel = rtc.begin();
     if (rtcDisponivel) {
-        Serial.println("RTC DS3231 encontrado (0x68).");
-        if (rtc.lostPower()) {
-            Serial.println("RTC sem hora valida: ajustando pelo horario de compilacao.");
+        Serial.println("RTC detectado no barramento I2C (0x68).");
+        if (rtcParadoOuSemHora()) {
+            Serial.println("RTC sem hora valida ou oscilador parado: ajustando provisoriamente pelo horario de compilacao (NTP corrige apos o WiFi).");
             rtc.adjust(DateTime(F(__DATE__), F(__TIME__)));
+            delay(10);
+        }
+        DateTime leituraTesteRtc = rtc.now();
+        if (dataHoraValida(leituraTesteRtc)) {
+            Serial.printf("Hora lida do RTC no boot: %04d-%02d-%02d %02d:%02d:%02d\n",
+                leituraTesteRtc.year(), leituraTesteRtc.month(), leituraTesteRtc.day(),
+                leituraTesteRtc.hour(), leituraTesteRtc.minute(), leituraTesteRtc.second());
+        } else {
+            Serial.printf("AVISO: RTC retornou data invalida (%04d-%02d-%02d %02d:%02d:%02d). Verifique se o VCC do modulo DS1307/HW-111 esta em 5V/VIN. Desativando registrado_em.\n",
+                leituraTesteRtc.year(), leituraTesteRtc.month(), leituraTesteRtc.day(),
+                leituraTesteRtc.hour(), leituraTesteRtc.minute(), leituraTesteRtc.second());
+            rtcDisponivel = false;
         }
     } else {
         Serial.println("RTC nao encontrado. O horario da leitura sera definido pelo servidor ao receber (registrado_em nao sera enviado pelo firmware).");
     }
 
     eepromDisponivel = detectarEeprom();
-    Serial.println(eepromDisponivel ? "EEPROM AT24C32 encontrada (0x50)." : "EEPROM nao encontrada.");
+    Serial.println(eepromDisponivel ? "EEPROM AT24C32 validada com sucesso (0x50)." : "EEPROM nao encontrada ou inativa (envio direto via RAM).");
 
     if (!sht4Disponivel && !bmeDisponivel && !ahtDisponivel) {
         Serial.printf("INFO: sem sensor dedicado de temp/umidade do ar no Wire (21/22). Temperatura/umidade do ar usara %s como fallback.\n",
@@ -560,6 +837,12 @@ void inicializarSensores() {
 
     analogReadResolution(12);
     analogSetAttenuation(ADC_11db);
+
+    if (BIRUTA_INSTALADA) {
+        Serial.printf("Biruta habilitada no GPIO %d.\n", DIRECAO_VENTO_PIN);
+    } else {
+        Serial.println("Biruta desativada (BIRUTA_INSTALADA = false; dir_vento nao sera enviado).");
+    }
 }
 
 //====================================================
@@ -580,6 +863,7 @@ void lerGloboNegro(float &temperatura, float &umidade) {
             Wire1.end();
             delay(10);
             Wire1.begin(GLOBO_SDA_PIN, GLOBO_SCL_PIN, GLOBO_I2C_CLOCK_HZ);
+            Wire1.setTimeOut(50);
             delay(20);
             if (ahtGlobo.begin(&Wire1)) {
                 Wire1.setClock(GLOBO_I2C_CLOCK_HZ);
@@ -717,15 +1001,25 @@ float lerLDR() {
     return map(analogRead(LDR_PIN), 0, 4095, 100, 0);
 }
 
+float lerDirecaoVento() {
+    if (!BIRUTA_INSTALADA) {
+        return NAN;
+    }
+    int valorAdc = analogRead(DIRECAO_VENTO_PIN);
+    // Mapeamento linear base (0-4095 -> 0-359 graus). Quando instalar um modelo
+    // especifico de divisor resistivo (ex.: SparkFun/Misol), ajuste as faixas aqui.
+    return map(valorAdc, 0, 4095, 0, 359);
+}
+
 bool faixaValida(float valor, float minimo, float maximo) {
     return !isnan(valor) && valor >= minimo && valor <= maximo;
 }
 
 //====================================================
-// COLETA DE UMA AMOSTRA (a cada 1 minuto)
+// COLETA DE UMA AMOSTRA (a cada 15 segundos)
 //====================================================
 void coletarAmostra() {
-    const char* nomeSensorGlobo = ahtGloboDisponivel ? "AHT10 (globo negro)" : "DHT22 (globo negro)";
+    const char *nomeSensorGlobo = ahtGloboDisponivel ? "AHT10 (globo negro)" : "DHT22 (globo negro)";
     float tempGloboNegro, umidGloboNegro;
     lerGloboNegro(tempGloboNegro, umidGloboNegro);
 
@@ -778,6 +1072,10 @@ void coletarAmostra() {
     }
 
     acLDR.adicionar(lerLDR());
+
+    if (BIRUTA_INSTALADA) {
+        acDirecaoVento.adicionar(lerDirecaoVento());
+    }
 
     Serial.printf("Amostra coletada (globo[%s]=%.1fC/%.1f%% [%d] | ambiente[%s]=%.1fC/%.1f%% | pressao=%.1f hPa)\n",
         ahtGloboDisponivel ? "AHT10-Wire1" : "DHT22",
@@ -848,54 +1146,65 @@ String classificar(float indice) {
 }
 
 //====================================================
-// EEPROM - LEITURA/ESCRITA BRUTA (AT24C32, endereco I2C 0x50)
+// EEPROM - LEITURA/ESCRITA COM ACK POLLING (AT24C32 / 24C32N, endereco 0x50)
 //====================================================
-void escreverEEPROM(int endereco, byte valor) {
+const byte ASSINATURA_EEPROM_1 = 0xA5;
+const byte ASSINATURA_EEPROM_2 = 0x5A;
+
+bool escreverEEPROM(int endereco, byte valor) {
+    if (!aguardarEepromPronta()) return false;
+
     Wire.beginTransmission(ENDERECO_EEPROM_I2C);
-    Wire.write(endereco >> 8);
+    Wire.write((endereco >> 8) & 0xFF);
     Wire.write(endereco & 0xFF);
     Wire.write(valor);
-    Wire.endTransmission();
-    delay(5);
+    if (Wire.endTransmission() != 0) return false;
+
+    // Aguarda o ciclo interno de gravacao por ACK polling (t_WR pode chegar a
+    // 10 ms no 24C32N; o antigo delay(5) fixo perdia bytes e corrompia registros).
+    return aguardarEepromPronta();
 }
 
 byte lerEEPROM(int endereco) {
+    if (!aguardarEepromPronta()) return 0xFF;
+
     Wire.beginTransmission(ENDERECO_EEPROM_I2C);
-    Wire.write(endereco >> 8);
+    Wire.write((endereco >> 8) & 0xFF);
     Wire.write(endereco & 0xFF);
-    Wire.endTransmission();
+    if (Wire.endTransmission() != 0) return 0xFF;
+
     Wire.requestFrom(ENDERECO_EEPROM_I2C, 1);
-    return Wire.available() ? Wire.read() : 0;
+    return Wire.available() ? Wire.read() : 0xFF;
 }
 
 void salvarControleEEPROM() {
-    Wire.beginTransmission(ENDERECO_EEPROM_I2C);
-    Wire.write(0);
-    Wire.write((totalRegistros >> 8) & 0xFF);
-    Wire.write(totalRegistros & 0xFF);
-    Wire.write((proximoRegistro >> 8) & 0xFF);
-    Wire.write(proximoRegistro & 0xFF);
-    Wire.endTransmission();
-    delay(5);
+    // Corrige bug anterior: so 1 byte de endereco era enviado (a AT24C32 exige 2),
+    // gravando os ponteiros da fila no lugar errado. Agora grava byte a byte com
+    // endereco completo + assinatura de integridade.
+    escreverEEPROM(0, (totalRegistros >> 8) & 0xFF);
+    escreverEEPROM(1, totalRegistros & 0xFF);
+    escreverEEPROM(2, (proximoRegistro >> 8) & 0xFF);
+    escreverEEPROM(3, proximoRegistro & 0xFF);
+    escreverEEPROM(4, ASSINATURA_EEPROM_1);
+    escreverEEPROM(5, ASSINATURA_EEPROM_2);
 }
 
 void carregarControleEEPROM() {
+    byte sig1 = lerEEPROM(4);
+    byte sig2 = lerEEPROM(5);
     totalRegistros = (lerEEPROM(0) << 8) | lerEEPROM(1);
     proximoRegistro = (lerEEPROM(2) << 8) | lerEEPROM(3);
 
-    // Valida os DOIS contadores independentemente. Antes, so
-    // "totalRegistros" era validado - se "proximoRegistro" viesse
-    // corrompido/nunca inicializado da EEPROM (ex: fila nova, dados de
-    // fabrica), o sistema aceitava um indice fora dos limites fisicos,
-    // gravando em endereco de memoria invalido e travando o envio
-    // silenciosamente, sem nenhuma mensagem de erro.
-    if (totalRegistros > MAX_REGISTROS || totalRegistros < 0
+    if (sig1 != ASSINATURA_EEPROM_1 || sig2 != ASSINATURA_EEPROM_2
+        || totalRegistros > MAX_REGISTROS || totalRegistros < 0
         || proximoRegistro >= MAX_REGISTROS || proximoRegistro < 0) {
+        Serial.println("EEPROM nova ou com cabecalho antigo/invalido: inicializando fila limpa (0 pendentes).");
         totalRegistros = 0;
         proximoRegistro = 0;
+        salvarControleEEPROM();
     }
 
-    Serial.printf("Fila recuperada da EEPROM: %d registros pendentes/historicos.\n", totalRegistros);
+    Serial.printf("Fila recuperada da EEPROM: %d registros pendentes.\n", totalRegistros);
 }
 
 uint32_t calcularChecksum(const RegistroMeteorologico &r) {
@@ -915,7 +1224,10 @@ void gravarRegistro(int indice, RegistroMeteorologico registro) {
     int endereco = ENDERECO_DADOS + (indice * TAM_REGISTRO);
     const byte *dados = (const byte *)&registro;
     for (int i = 0; i < TAM_REGISTRO; i++) {
-        escreverEEPROM(endereco + i, dados[i]);
+        // So regrava bytes que mudaram (mais rapido e poupa a vida util da EEPROM)
+        if (lerEEPROM(endereco + i) != dados[i]) {
+            escreverEEPROM(endereco + i, dados[i]);
+        }
     }
 }
 
@@ -954,12 +1266,16 @@ void gravarRegistroPendente() {
 
     if (rtcDisponivel) {
         DateTime agora = rtc.now();
-        registro.ano = agora.year();
-        registro.mes = agora.month();
-        registro.dia = agora.day();
-        registro.hora = agora.hour();
-        registro.minuto = agora.minute();
-        registro.segundo = agora.second();
+        if (dataHoraValida(agora)) {
+            registro.ano = agora.year();
+            registro.mes = agora.month();
+            registro.dia = agora.day();
+            registro.hora = agora.hour();
+            registro.minuto = agora.minute();
+            registro.segundo = agora.second();
+        } else {
+            Serial.println("AVISO: leitura invalida do RTC neste ciclo; o servidor definira registrado_em.");
+        }
     }
 
     registro.tempGloboNegro = acTempGloboNegro.media();
@@ -983,36 +1299,60 @@ void gravarRegistroPendente() {
     registro.indiceCalor = (!isnan(registro.tempAr) && !isnan(registro.umidAr))
         ? calcularIndiceCalor(registro.tempAr, registro.umidAr) : NAN;
 
-
-    // Chuva acumulada nesse ciclo (le e zera o contador de pulsos)
+    // Chuva acumulada nesse ciclo (le e zera o contador de pulsos validados)
     noInterrupts();
     unsigned long pulsosChuva = pulsosChuvaContador;
     pulsosChuvaContador = 0;
     interrupts();
-    registro.chuvaMm = pulsosChuva * MM_POR_PULSO_CHUVA;
+    float chuvaCalculada = pulsosChuva * MM_POR_PULSO_CHUVA;
+    if (faixaValida(chuvaCalculada, 0.0, CHUVA_MAX_MM_POR_CICLO)) {
+        registro.chuvaMm = chuvaCalculada;
+    } else {
+        registro.chuvaMm = NAN;
+        leiturasDescartadasFaixa++;
+    }
 
-    // Velocidade media do vento nesse ciclo
-    noInterrupts();
-    unsigned long pulsosVento = pulsosVentoContador;
-    pulsosVentoContador = 0;
-    interrupts();
-    float segundosCiclo = INTERVALO_AGREGACAO_MS / 1000.0;
-    registro.velVento = (pulsosVento / segundosCiclo) * CONSTANTE_ANEMOMETRO;
+    // Velocidade media do vento nesse ciclo de 30s (somente se anemometro instalado)
+    if (ANEMOMETRO_INSTALADO) {
+        noInterrupts();
+        unsigned long pulsosVento = pulsosVentoContador;
+        pulsosVentoContador = 0;
+        interrupts();
+        float segundosCiclo = INTERVALO_AGREGACAO_MS / 1000.0;
+        registro.velVento = (pulsosVento / segundosCiclo) * CONSTANTE_ANEMOMETRO;
+    } else {
+        pulsosVentoContador = 0;
+        registro.velVento = NAN;
+    }
+    registro.direcaoVento = BIRUTA_INSTALADA ? acDirecaoVento.media() : NAN;
 
-    registro.enviado = false;
+    registro.enviado = ENVIO_PENDENTE;
 
     if (eepromDisponivel) {
         int indice = proximoRegistro;
         gravarRegistro(indice, registro);
 
-        proximoRegistro = (proximoRegistro + 1) % MAX_REGISTROS;
-        if (totalRegistros < MAX_REGISTROS) {
-            totalRegistros++;
+        RegistroMeteorologico conferencia;
+        if (lerRegistro(indice, conferencia)) {
+            proximoRegistro = (proximoRegistro + 1) % MAX_REGISTROS;
+            if (totalRegistros < MAX_REGISTROS) {
+                totalRegistros++;
+            }
+            salvarControleEEPROM();
+            Serial.printf("Registro persistido na fila EEPROM (indice %d). Total pendentes: %d\n", indice, totalRegistros);
+        } else {
+            Serial.println("ERRO: falha ao confirmar gravacao na EEPROM! Alternando automaticamente para envio via RAM.");
+            eepromDisponivel = false;
+            registroPendenteRAM = registro;
+            registroPendenteRAMValido = true;
         }
-        salvarControleEEPROM();
-
-        Serial.printf("Registro persistido na fila EEPROM (indice %d). Total pendentes/historico: %d\n", indice, totalRegistros);
     } else {
+        if (registroPendenteRAMValido &&
+            registroPendenteRAM.enviado == ENVIO_PENDENTE &&
+            !isnan(registroPendenteRAM.chuvaMm) &&
+            registroPendenteRAM.chuvaMm > 0.0f && !isnan(registro.chuvaMm)) {
+            registro.chuvaMm += registroPendenteRAM.chuvaMm;
+        }
         registroPendenteRAM = registro;
         registroPendenteRAMValido = true;
         Serial.println("Registro guardado no buffer RAM (sem EEPROM disponivel).");
@@ -1029,6 +1369,7 @@ void gravarRegistroPendente() {
     acCo2.limpar();
     acTvoc.limpar();
     acAqi.limpar();
+    acDirecaoVento.limpar();
 }
 
 //====================================================
@@ -1046,8 +1387,8 @@ String montarJSON(const RegistroMeteorologico &r) {
     if (!isnan(r.co2)) json["co2_ppm"] = r.co2;
     if (!isnan(r.tvoc)) json["tvoc_ppb"] = r.tvoc;
     if (!isnan(r.aqi)) json["aqi"] = (int)round(r.aqi);
-    json["indice_uv"] = r.indiceUV;
-    json["luminosidade"] = r.luminosidade;
+    if (!isnan(r.indiceUV)) json["indice_uv"] = r.indiceUV;
+    if (!isnan(r.luminosidade)) json["luminosidade"] = r.luminosidade;
 
     if (!isnan(r.ITGU)) {
         json["itgu"] = r.ITGU;
@@ -1062,11 +1403,15 @@ String montarJSON(const RegistroMeteorologico &r) {
         json["indice_calor_classificacao"] = classificarIndiceCalor(r.indiceCalor);
     }
 
-    json["chuva_mm"] = r.chuvaMm;
-    json["vel_vento"] = r.velVento;
+    if (!isnan(r.chuvaMm)) json["chuva_mm"] = r.chuvaMm;
+    if (!isnan(r.velVento)) json["vel_vento"] = r.velVento;
+    if (!isnan(r.direcaoVento)) json["dir_vento"] = r.direcaoVento;
     json["tipo_agregacao"] = "agregado";
 
-    if (r.ano > 0) {
+    // So envia registrado_em se a data for plenamente valida (data invalida do
+    // RTC gerava HTTP 422 no Laravel e travava a fila para sempre).
+    if (r.ano >= 2025 && r.ano <= 2099 && r.mes >= 1 && r.mes <= 12 &&
+        r.dia >= 1 && r.dia <= 31 && r.hora <= 23 && r.minuto <= 59 && r.segundo <= 59) {
         char timestamp[20];
         snprintf(timestamp, sizeof(timestamp), "%04d-%02d-%02d %02d:%02d:%02d",
                  r.ano, r.mes, r.dia, r.hora, r.minuto, r.segundo);
@@ -1081,7 +1426,7 @@ String montarJSON(const RegistroMeteorologico &r) {
 //====================================================
 // ENVIO HTTP PARA UM DESTINO
 //====================================================
-bool enviarParaUmServidor(const char* url, const char* token, const String& json, String& status) {
+bool enviarParaUmServidor(const char *url, const char *token, const String &json, String &status) {
     if (strlen(url) == 0 || strlen(token) == 0) {
         status = "nao configurado";
         return true;
@@ -1111,6 +1456,9 @@ bool enviarParaUmServidor(const char* url, const char* token, const String& json
         : ("erro: " + (codigo > 0 ? String(codigo) : http.errorToString(codigo)));
 
     Serial.printf("[%s] %s\n", url, status.c_str());
+    if (!sucesso && codigo > 0) {
+        Serial.printf("   Detalhe da resposta HTTP %d: %s\n", codigo, http.getString().c_str());
+    }
 
     http.end();
     return sucesso;
@@ -1136,7 +1484,8 @@ void tentarDrenarFila() {
             return;
         }
 
-        if (registro.enviado) {
+        if (registro.enviado == ENVIO_LEGADO_OK ||
+            (registro.enviado & ENVIO_COMPLETO) == ENVIO_COMPLETO) {
             totalRegistros--;
             salvarControleEEPROM();
             return;
@@ -1145,17 +1494,30 @@ void tentarDrenarFila() {
         String json = montarJSON(registro);
         Serial.println("Tentando enviar registro pendente da fila (EEPROM)...");
 
-        bool sucessoLocal = enviarParaUmServidor(servidorUrlLocal.c_str(), tokenLocal.c_str(), json, ultimoStatusLocal);
-        bool sucessoProducao = enviarParaUmServidor(servidorUrlProducao.c_str(), tokenProducao.c_str(), json, ultimoStatusProducao);
+        bool jaEnviouLocal = (registro.enviado & ENVIO_LOCAL_OK) != 0;
+        bool sucessoLocal = jaEnviouLocal ||
+            enviarParaUmServidor(servidorUrlLocal.c_str(), tokenLocal.c_str(), json, ultimoStatusLocal);
 
-        if (sucessoLocal && sucessoProducao) {
-            registro.enviado = true;
+        bool jaEnviouProducao = (registro.enviado & ENVIO_PRODUCAO_OK) != 0;
+        bool sucessoProducao = jaEnviouProducao ||
+            enviarParaUmServidor(servidorUrlProducao.c_str(), tokenProducao.c_str(), json, ultimoStatusProducao);
+
+        uint8_t novoStatus = registro.enviado;
+        if (sucessoLocal) novoStatus |= ENVIO_LOCAL_OK;
+        if (sucessoProducao) novoStatus |= ENVIO_PRODUCAO_OK;
+
+        if ((novoStatus & ENVIO_COMPLETO) == ENVIO_COMPLETO) {
+            registro.enviado = ENVIO_COMPLETO;
             gravarRegistro(indiceMaisAntigo, registro);
             totalRegistros--;
             salvarControleEEPROM();
             Serial.printf("Registro enviado com sucesso. Restam %d na fila.\n", totalRegistros);
         } else {
-            Serial.println("Falha no envio. Registro permanece na fila para nova tentativa.");
+            if (novoStatus != registro.enviado) {
+                registro.enviado = novoStatus;
+                gravarRegistro(indiceMaisAntigo, registro);
+            }
+            Serial.println("Falha parcial/total no envio. Apenas o destino pendente sera retentado.");
         }
     } else {
         if (!registroPendenteRAMValido) return;
@@ -1163,14 +1525,22 @@ void tentarDrenarFila() {
         String json = montarJSON(registroPendenteRAM);
         Serial.println("Tentando enviar registro pendente do buffer RAM...");
 
-        bool sucessoLocal = enviarParaUmServidor(servidorUrlLocal.c_str(), tokenLocal.c_str(), json, ultimoStatusLocal);
-        bool sucessoProducao = enviarParaUmServidor(servidorUrlProducao.c_str(), tokenProducao.c_str(), json, ultimoStatusProducao);
+        bool jaEnviouLocal = (registroPendenteRAM.enviado & ENVIO_LOCAL_OK) != 0;
+        bool sucessoLocal = jaEnviouLocal ||
+            enviarParaUmServidor(servidorUrlLocal.c_str(), tokenLocal.c_str(), json, ultimoStatusLocal);
 
-        if (sucessoLocal && sucessoProducao) {
+        bool jaEnviouProducao = (registroPendenteRAM.enviado & ENVIO_PRODUCAO_OK) != 0;
+        bool sucessoProducao = jaEnviouProducao ||
+            enviarParaUmServidor(servidorUrlProducao.c_str(), tokenProducao.c_str(), json, ultimoStatusProducao);
+
+        if (sucessoLocal) registroPendenteRAM.enviado |= ENVIO_LOCAL_OK;
+        if (sucessoProducao) registroPendenteRAM.enviado |= ENVIO_PRODUCAO_OK;
+
+        if ((registroPendenteRAM.enviado & ENVIO_COMPLETO) == ENVIO_COMPLETO) {
             registroPendenteRAMValido = false;
             Serial.println("Registro (RAM) enviado com sucesso.");
         } else {
-            Serial.println("Falha no envio. Registro (RAM) permanece para nova tentativa.");
+            Serial.println("Falha parcial/total no envio (RAM). Apenas o destino pendente sera retentado.");
         }
     }
 }
@@ -1234,6 +1604,7 @@ void configurarServidorAdmin() {
         html += " | EEPROM=" + String(eepromDisponivel ? "sim" : "nao") + "<br>";
         html += "Fonte de ambiente atual: " + fonteAmbienteAtual + "<br>";
         html += "Descartes (faixa invalida): " + String(leiturasDescartadasFaixa) + "<br>";
+        html += "Pulsos de ruido filtrados (chuva): " + String(pulsosChuvaRuidoDescartados) + "<br>";
         html += "Ultimo envio local: " + ultimoStatusLocal + "<br>";
         html += "Ultimo envio producao: " + ultimoStatusProducao + "</div>";
 

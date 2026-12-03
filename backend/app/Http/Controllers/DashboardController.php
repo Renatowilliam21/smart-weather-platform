@@ -5,6 +5,7 @@ namespace App\Http\Controllers;
 use App\Models\AlertaDisparado;
 use App\Models\Estacao;
 use App\Models\EstacaoOfflineEvento;
+use App\Models\Leitura;
 use App\Services\SerieMetricaService;
 use Illuminate\Http\Request;
 use Inertia\Inertia;
@@ -67,28 +68,42 @@ class DashboardController extends Controller
             ->pluck('estacao_id')
             ->toArray();
 
-        return Estacao::where('ativo', true)
-            ->with('ultimaLeitura')
-            ->get()
-            ->map(function ($estacao) use ($idsOffline) {
-                $ultima = $estacao->ultimaLeitura;
+        $estacoes = Estacao::where('ativo', true)
+            ->addSelect([
+                'ultima_leitura_id' => Leitura::select('id')
+                    ->whereColumn('estacao_id', 'estacoes.id')
+                    ->orderByDesc('registrado_em')
+                    ->orderByDesc('id')
+                    ->limit(1),
+            ])
+            ->get();
 
-                return [
-                    'id' => $estacao->id,
-                    'nome' => $estacao->nome,
-                    'localizacao' => $estacao->localizacao,
-                    'latitude' => $estacao->latitude,
-                    'longitude' => $estacao->longitude,
-                    'offline' => in_array($estacao->id, $idsOffline),
-                    'ultima_leitura' => $ultima ? [
-                        'temperatura_ar' => $ultima->temperatura_ar,
-                        'umidade_ar' => $ultima->umidade_ar,
-                        'itgu' => $ultima->itgu,
-                        'itgu_classificacao' => $ultima->itgu_classificacao,
-                        'registrado_em' => $ultima->registrado_em,
-                    ] : null,
-                ];
-            });
+        $idsUltimasLeituras = $estacoes->pluck('ultima_leitura_id')->filter()->values();
+        $ultimasPorId = $idsUltimasLeituras->isNotEmpty()
+            ? Leitura::whereIn('id', $idsUltimasLeituras)->get()->keyBy('id')
+            : collect();
+
+        return $estacoes->map(function ($estacao) use ($idsOffline, $ultimasPorId) {
+            $ultima = $estacao->ultima_leitura_id
+                ? $ultimasPorId->get($estacao->ultima_leitura_id)
+                : null;
+
+            return [
+                'id' => $estacao->id,
+                'nome' => $estacao->nome,
+                'localizacao' => $estacao->localizacao,
+                'latitude' => $estacao->latitude,
+                'longitude' => $estacao->longitude,
+                'offline' => in_array($estacao->id, $idsOffline),
+                'ultima_leitura' => $ultima ? [
+                    'temperatura_ar' => $ultima->temperatura_ar,
+                    'umidade_ar' => $ultima->umidade_ar,
+                    'itgu' => $ultima->itgu,
+                    'itgu_classificacao' => $ultima->itgu_classificacao,
+                    'registrado_em' => $ultima->registrado_em,
+                ] : null,
+            ];
+        });
     }
 
     private function alertasRecentes(?int $estacaoId = null)

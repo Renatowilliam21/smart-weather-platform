@@ -9,7 +9,7 @@ import { ChevronDown, Menu, X } from 'lucide-react';
 import { useState } from 'react';
 
 export default function AuthenticatedLayout({ header, breadcrumbs, children }) {
-    const user = usePage().props.auth.user;
+    const user = usePage().props.auth?.user;
 
     const [showingNavigationDropdown, setShowingNavigationDropdown] =
         useState(false);
@@ -39,28 +39,24 @@ export default function AuthenticatedLayout({ header, breadcrumbs, children }) {
                                 <NavLink
                                     href={route('dashboard')}
                                     active={route().current('dashboard')}
-                                    prefetch
                                 >
                                     Dashboard
                                 </NavLink>
                                 <NavLink
                                     href={route('estacoes.index')}
                                     active={route().current('estacoes.*') || route().current('boletim.*')}
-                                    prefetch
                                 >
                                     Estações
                                 </NavLink>
                                 <NavLink
                                     href={route('alertas-config.index')}
                                     active={route().current('alertas-config.*')}
-                                    prefetch
                                 >
                                     Alertas
                                 </NavLink>
                                 <NavLink
                                     href={route('leituras.index')}
                                     active={route().current('leituras.*')}
-                                    prefetch
                                 >
                                     Histórico
                                 </NavLink>
@@ -91,14 +87,12 @@ export default function AuthenticatedLayout({ header, breadcrumbs, children }) {
                                 <NavLink
                                     href={route('api-tokens.index')}
                                     active={route().current('api-tokens.*')}
-                                    prefetch
                                 >
                                     Tokens API
                                 </NavLink>
                                 <NavLink
                                     href={route('auditoria.index')}
                                     active={route().current('auditoria.*')}
-                                    prefetch
                                 >
                                     Auditoria
                                 </NavLink>
@@ -114,7 +108,7 @@ export default function AuthenticatedLayout({ header, breadcrumbs, children }) {
                                                 type="button"
                                                 className="inline-flex items-center rounded-md border border-transparent bg-white px-3 py-2 text-sm font-medium leading-4 text-gray-500 transition duration-150 ease-in-out hover:text-gray-700 focus:outline-none"
                                             >
-                                                {user.name}
+                                                {user?.name}
 
                                                 <ChevronDown className="-me-0.5 ms-2 h-4 w-4" aria-hidden="true" />
                                             </button>
@@ -218,10 +212,10 @@ export default function AuthenticatedLayout({ header, breadcrumbs, children }) {
                     <div className="border-t border-gray-200 pb-1 pt-4">
                         <div className="px-4">
                             <div className="text-base font-medium text-gray-800">
-                                {user.name}
+                                {user?.name}
                             </div>
                             <div className="text-sm font-medium text-gray-500">
-                                {user.email}
+                                {user?.email}
                             </div>
                         </div>
 

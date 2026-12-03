@@ -8,6 +8,12 @@ export default function Index({ estacoes }) {
     const [estacaoParaExcluir, setEstacaoParaExcluir] = useState(null);
     const [excluindo, setExcluindo] = useState(false);
 
+    const registrarOrigemEstacoes = () => {
+        try {
+            sessionStorage.setItem('origem_detalhe_estacao', 'estacoes');
+        } catch {}
+    };
+
     const executarExclusao = () => {
         if (!estacaoParaExcluir) return;
         setExcluindo(true);
@@ -60,6 +66,7 @@ export default function Index({ estacoes }) {
                                                 <td className="px-6 py-4 font-medium text-gray-800">
                                                     <Link
                                                         href={route('estacoes.show', estacao.id)}
+                                                        onClick={registrarOrigemEstacoes}
                                                         className="inline-flex items-center gap-1.5 text-gray-900 hover:text-indigo-600 hover:underline transition-colors"
                                                         title={`Ver detalhes de ${estacao.nome}`}
                                                     >
@@ -87,6 +94,7 @@ export default function Index({ estacoes }) {
                                                 <td className="px-6 py-4 text-right whitespace-nowrap space-x-3">
                                                     <Link
                                                         href={route('estacoes.show', estacao.id)}
+                                                        onClick={registrarOrigemEstacoes}
                                                         className="text-indigo-600 hover:underline font-medium"
                                                     >
                                                         Detalhes

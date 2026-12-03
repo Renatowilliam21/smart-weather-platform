@@ -4,9 +4,11 @@ namespace App\Http\Controllers;
 
 use App\Models\Estacao;
 use App\Models\AlertaDisparado;
+use App\Models\Leitura;
 use App\Services\SerieMetricaService;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Str;
 use Inertia\Inertia;
 use Inertia\Response;
@@ -53,10 +55,24 @@ class EstacaoController extends Controller
 
     public function index(): Response
     {
+        $contagens = Cache::remember('estacoes_leituras_count', 60, fn () => Leitura::query()
+            ->toBase()
+            ->selectRaw('estacao_id, COUNT(*) as total')
+            ->groupBy('estacao_id')
+            ->pluck('total', 'estacao_id')
+            ->all()
+        );
+
+        $estacoes = Estacao::orderBy('nome')
+            ->get()
+            ->map(function (Estacao $estacao) use ($contagens) {
+                $estacao->setAttribute('leituras_count', (int) ($contagens[$estacao->id] ?? 0));
+
+                return $estacao;
+            });
+
         return Inertia::render('Estacoes/Index', [
-            'estacoes' => Estacao::withCount('leituras')
-                ->orderBy('nome')
-                ->get(),
+            'estacoes' => $estacoes,
         ]);
     }
 

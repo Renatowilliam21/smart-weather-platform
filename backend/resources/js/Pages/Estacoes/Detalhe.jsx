@@ -188,6 +188,16 @@ export default function Detalhe({
     alertasRecentes: alertasIniciais,
 }) {
     const [alertasRecentes, setAlertasRecentes] = useState(alertasIniciais);
+    const [origemNavegacao] = useState(() => {
+        try {
+            return sessionStorage.getItem('origem_detalhe_estacao') === 'estacoes' ? 'estacoes' : 'dashboard';
+        } catch {
+            return 'dashboard';
+        }
+    });
+
+    const rotaVoltar = origemNavegacao === 'estacoes' ? route('estacoes.index') : route('dashboard');
+    const rotuloVoltar = origemNavegacao === 'estacoes' ? 'Voltar para Estações' : 'Voltar para o Dashboard';
 
     useEffect(() => {
         setAlertasRecentes(alertasIniciais);
@@ -257,10 +267,10 @@ export default function Detalhe({
             header={
                 <div className="flex flex-wrap items-center gap-3">
                     <Link
-                        href={route('estacoes.index')}
+                        href={rotaVoltar}
                         className="text-gray-400 hover:text-gray-600 transition-colors"
-                        aria-label="Voltar para Estações"
-                        title="Voltar para Estações"
+                        aria-label={rotuloVoltar}
+                        title={rotuloVoltar}
                     >
                         <ArrowLeft className="h-5 w-5" aria-hidden="true" />
                     </Link>

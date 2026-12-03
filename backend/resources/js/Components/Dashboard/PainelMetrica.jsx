@@ -112,7 +112,7 @@ export default function GraficoMetrica({
 
                     {!temDadosValidos && (
                         <div className="absolute inset-0 flex items-center justify-center pointer-events-none pb-8">
-                            <div className="bg-white/90 backdrop-blur-xs px-4 py-2.5 rounded-lg border border-gray-200 shadow-sm text-sm text-gray-600 flex items-center gap-2">
+                            <div className="bg-white/90 backdrop-blur-sm px-4 py-2.5 rounded-lg border border-gray-200 shadow-sm text-sm text-gray-600 flex items-center gap-2">
                                 <Info className="w-4 h-4 text-amber-500 shrink-0" aria-hidden="true" />
                                 <span>Nenhum dado registrado para esta métrica no período selecionado</span>
                             </div>

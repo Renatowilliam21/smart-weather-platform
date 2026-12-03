@@ -16,11 +16,11 @@ export default function MapaEstacoes({ estacoes }) {
         : [-5.1, -39.1];
 
     return (
-        <div className="bg-white overflow-hidden shadow-sm sm:rounded-lg p-6 flex flex-col h-full isolate">
+        <div className="bg-white overflow-hidden shadow-sm sm:rounded-lg p-6 isolate">
             <h3 className="font-semibold text-lg text-gray-800 mb-4">Localização das Estações</h3>
             {comCoordenadas.length > 0 ? (
-                <div className="flex-1 min-h-[300px] w-full rounded-lg overflow-hidden">
-                    <MapContainer center={centro} zoom={10} style={{ height: '100%', minHeight: '300px', width: '100%' }}>
+                <div className="h-[300px] w-full rounded-lg overflow-hidden">
+                    <MapContainer center={centro} zoom={10} style={{ height: '300px', width: '100%' }}>
                         <TileLayer
                             url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
                             attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
@@ -46,7 +46,7 @@ export default function MapaEstacoes({ estacoes }) {
                     </MapContainer>
                 </div>
             ) : (
-                <div className="flex-1 min-h-[200px] flex items-center justify-center">
+                <div className="h-[300px] flex items-center justify-center">
                     <p className="text-sm text-gray-400">Nenhuma estação com coordenadas cadastradas</p>
                 </div>
             )}

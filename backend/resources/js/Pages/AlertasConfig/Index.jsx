@@ -1,7 +1,8 @@
 import ConfirmModal from '@/Components/ConfirmModal';
+import { PARAMETROS_ALERTA } from '@/Components/Dashboard/PainelAlertasRecentes';
 import AuthenticatedLayout from '@/Layouts/AuthenticatedLayout';
 import { Head, Link, router } from '@inertiajs/react';
-import { Plus } from 'lucide-react';
+import { BellOff, BellRing, Plus } from 'lucide-react';
 import { useState } from 'react';
 
 export default function Index({ alertasConfig }) {
@@ -55,45 +56,57 @@ export default function Index({ alertasConfig }) {
                                 </thead>
                                 <tbody className="divide-y divide-gray-100">
                                     {alertasConfig.length > 0 ? (
-                                        alertasConfig.map((config) => (
-                                            <tr key={config.id} className="hover:bg-gray-50/70 transition-colors">
-                                                <td className="px-6 py-4 font-medium text-gray-800">
-                                                    {config.estacao_nome}
-                                                </td>
-                                                <td className="px-6 py-4 text-gray-600">
-                                                    {config.parametro_label}
-                                                </td>
-                                                <td className="px-6 py-4 text-gray-600 font-mono">
-                                                    {config.operador} {config.valor_limite}
-                                                </td>
-                                                <td className="px-6 py-4">
-                                                    <span
-                                                        className={`inline-flex items-center h-6 px-2.5 rounded text-xs font-medium leading-none ${
-                                                            config.ativo
-                                                                ? 'bg-green-100 text-green-800'
-                                                                : 'bg-gray-100 text-gray-600'
-                                                        }`}
-                                                    >
-                                                        {config.ativo ? 'Ativo' : 'Inativo'}
-                                                    </span>
-                                                </td>
-                                                <td className="px-6 py-4 text-right whitespace-nowrap space-x-3">
-                                                    <Link
-                                                        href={route('alertas-config.edit', config.id)}
-                                                        className="text-blue-600 hover:underline"
-                                                    >
-                                                        Editar
-                                                    </Link>
-                                                    <button
-                                                        type="button"
-                                                        onClick={() => setConfigParaExcluir(config)}
-                                                        className="text-red-600 hover:underline"
-                                                    >
-                                                        Remover
-                                                    </button>
-                                                </td>
-                                            </tr>
-                                        ))
+                                        alertasConfig.map((config) => {
+                                            const unidade = PARAMETROS_ALERTA[config.parametro]?.unidade ?? '';
+
+                                            return (
+                                                <tr key={config.id} className="hover:bg-gray-50/70 transition-colors">
+                                                    <td className="px-6 py-4 font-medium text-gray-800">
+                                                        {config.estacao_nome}
+                                                    </td>
+                                                    <td className="px-6 py-4 text-gray-700">
+                                                        {config.parametro_label}
+                                                    </td>
+                                                    <td className="px-6 py-4">
+                                                        <span className="inline-flex items-center h-6 px-2.5 rounded bg-amber-50 text-amber-800 border border-amber-200 font-mono text-xs font-medium leading-none">
+                                                            {config.operador} {config.valor_limite}
+                                                            {unidade}
+                                                        </span>
+                                                    </td>
+                                                    <td className="px-6 py-4">
+                                                        <span
+                                                            className={`inline-flex items-center gap-1 h-6 px-2.5 rounded text-xs font-medium leading-none ${
+                                                                config.ativo
+                                                                    ? 'bg-emerald-100 text-emerald-800'
+                                                                    : 'bg-gray-100 text-gray-600'
+                                                            }`}
+                                                        >
+                                                            {config.ativo ? (
+                                                                <BellRing className="h-3 w-3" aria-hidden="true" />
+                                                            ) : (
+                                                                <BellOff className="h-3 w-3" aria-hidden="true" />
+                                                            )}
+                                                            {config.ativo ? 'Ativo' : 'Inativo'}
+                                                        </span>
+                                                    </td>
+                                                    <td className="px-6 py-4 text-right whitespace-nowrap space-x-3">
+                                                        <Link
+                                                            href={route('alertas-config.edit', config.id)}
+                                                            className="text-blue-600 hover:underline"
+                                                        >
+                                                            Editar
+                                                        </Link>
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => setConfigParaExcluir(config)}
+                                                            className="text-red-600 hover:underline"
+                                                        >
+                                                            Remover
+                                                        </button>
+                                                    </td>
+                                                </tr>
+                                            );
+                                        })
                                     ) : (
                                         <tr>
                                             <td colSpan={5} className="px-6 py-8 text-center text-gray-400">

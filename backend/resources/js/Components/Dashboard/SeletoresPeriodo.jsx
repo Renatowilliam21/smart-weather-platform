@@ -15,6 +15,13 @@ export const METRICAS = {
     vel_vento: { rotulo: 'Vel. Vento', unidade: 'km/h' },
 };
 
+export function obterDataLocalISO(d = new Date()) {
+    const ano = d.getFullYear();
+    const mes = String(d.getMonth() + 1).padStart(2, '0');
+    const dia = String(d.getDate()).padStart(2, '0');
+    return `${ano}-${mes}-${dia}`;
+}
+
 export function SeletorMetrica({ metricasDisponiveis, metricaSelecionada, onChange }) {
     return (
         <div className="flex flex-wrap gap-1.5">
@@ -25,7 +32,7 @@ export function SeletorMetrica({ metricasDisponiveis, metricaSelecionada, onChan
                     onClick={() => onChange(chave)}
                     className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors ${
                         metricaSelecionada === chave
-                            ? 'bg-indigo-50 text-indigo-700 border border-indigo-200 shadow-xs'
+                            ? 'bg-indigo-50 text-indigo-700 border border-indigo-200 shadow-sm'
                             : 'bg-gray-50 text-gray-600 border border-gray-200 hover:bg-gray-100'
                     }`}
                 >
@@ -78,11 +85,11 @@ export function ajustarData(dataISO, periodo, direcao) {
     } else {
         d.setDate(d.getDate() + direcao);
     }
-    return d.toISOString().split('T')[0];
+    return obterDataLocalISO(d);
 }
 
 export function NavegacaoPeriodo({ periodo, dataReferencia, navegacaoPeriodo, onNavegar, disabled = false }) {
-    const hojeISO = new Date().toISOString().split('T')[0];
+    const hojeISO = obterDataLocalISO();
     const anoAtual = new Date().getFullYear();
     const anosDisponiveis = [anoAtual, anoAtual - 1, anoAtual - 2, anoAtual - 3];
     const podeAvancar = navegacaoPeriodo?.pode_avancar ?? true;
@@ -171,7 +178,7 @@ export function BarraFiltroTemporal({
     disabled = false,
 }) {
     return (
-        <div className="bg-white border border-gray-200 shadow-xs sm:rounded-lg px-4 py-2.5 flex items-center justify-between gap-3 flex-wrap">
+        <div className="bg-white border border-gray-200 shadow-sm sm:rounded-lg px-4 py-2.5 flex items-center justify-between gap-3 flex-wrap">
             <NavegacaoPeriodo
                 periodo={periodo}
                 dataReferencia={dataReferencia}

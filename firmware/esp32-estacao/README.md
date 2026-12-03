@@ -67,9 +67,9 @@ reinicia o ESP32, reabrindo o portal de conexão.
 
 ## Coleta e agregação
 
-- Coleta interna: a cada **15 segundos** (`INTERVALO_COLETA_MS = 15000` — acumula 4 amostras por minuto na memória RAM para filtrar ruídos pontuais)
-- Envio agregado ao sistema web: a cada **1 minuto** (`INTERVALO_AGREGACAO_MS = 60000`), calcula a média das amostras acumuladas no minuto e envia imediatamente uma leitura consolidada (`tipo_agregacao: "agregado"`)
-- Retentativa em caso de falha: se a rede oscilar, o registro permanece na fila (EEPROM ou RAM) e uma nova tentativa é feita a cada **15 segundos** (`INTERVALO_TENTATIVA_ENVIO_MS = 15000`) até obter `HTTP 201`
+- Coleta interna: a cada **15 segundos** (`INTERVALO_COLETA_MS = 15000` — acumula 2 amostras por ciclo de 30s na memória RAM para filtrar ruídos pontuais)
+- Envio agregado ao sistema web: a cada **30 segundos** (`INTERVALO_AGREGACAO_MS = 30000`), calcula a média das amostras acumuladas no ciclo e envia imediatamente uma leitura consolidada (`tipo_agregacao: "agregado"`)
+- Retentativa em caso de falha: se a rede oscilar, o registro permanece na fila (EEPROM ou RAM) e uma nova tentativa é feita a cada **15 segundos** (`INTERVALO_TENTATIVA_ENVIO_MS = 15000`) apenas para o destino pendente até obter `HTTP 201`
 
 ## Envio duplo (local + produção)
 
@@ -210,3 +210,15 @@ sensor de ambiente dedicado, esses dois pares normalmente diferem.
   transparente para o DHT22 (`GPIO 4`) nas placas antigas, auto-recuperacao
   do `Wire1` em caso de ruido eletrico e inclusao condicional da biblioteca
   `Adafruit_VEML7700.h` (`__has_include`).
+- v2.12: unifica o ciclo de envio em `30s`, calibra o pluviometro de bascula
+  PB10 em `0,25 mm/pulso`, adiciona filtro digital anti-ruido em tempo real
+  via tarefa FreeRTOS (7 amostras em `0..6 ms` + confirmacao de reabertura do
+  *reed switch* + *debounce* de `450 ms`), separa a confirmacao de envio entre
+  servidor Local e Producao para evitar duplicidade e mantem a biruta
+  (`GPIO 32`) desativada por padrao (`BIRUTA_INSTALADA = false`).
+- v2.13: corrige escrita na EEPROM `AT24C32` / `24C32N` (envio dos 2 bytes de
+  endereco no cabecalho da fila + *ACK polling* no lugar de `delay(5)` fixo),
+  adiciona autoteste de leitura/escrita da EEPROM no boot com *fallback*
+  automatico para RAM, valida integralmente a data do RTC (`DS3231` e
+  `DS1307`/`HW-111`) antes de enviar `registrado_em`, sincroniza o RTC via NTP
+  (`UTC-3`) ao conectar no Wi-Fi e adiciona a flag `ANEMOMETRO_INSTALADO`.
